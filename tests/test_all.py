@@ -1,3 +1,4 @@
+import datetime as dt
 import hashlib
 import json
 import os
@@ -10,12 +11,14 @@ import unittest
 from unittest import mock
 
 from cache import Cache
-from camera import day_bounds
+from camera import day_bounds, free_port
 from fake import FakeCamera
 import media as media_mod
 from media import Media, Piece, plan, playlist
 from live import (CLOSED, Live, Mp4Stream, codec_string,
                   fragment_has_video_keyframe, iter_boxes, parse_init)
+import markers
+from markers import ConfigError, MarkerService, parse_config, topic_matches
 from service import EXPORT, PLAY, THUMB, CameraError, MediaSlot, classify
 import viewer
 
@@ -1174,6 +1177,345 @@ class LatencyTests(unittest.TestCase):
         median = ordered[len(ordered) // 2]
         self.assertLess(median, 0.5, f'median SD latency {median:.3f}s')
         self.assertLess(max(samples), 1.0, f'max SD latency {max(samples):.3f}s')
+
+
+class FakeReason:
+    def __init__(self, failure=False):
+        self.is_failure = failure
+
+    def __str__(self):
+        return 'refused' if self.is_failure else 'success'
+
+
+class FakeMessage:
+    def __init__(self, topic, payload, retain=False):
+        self.topic = topic
+        self.payload = payload
+        self.retain = retain
+
+
+class FakeMqtt:
+    def __init__(self, config=None):
+        self.config = config
+        self.on_connect = self.on_disconnect = self.on_connect_fail = self.on_message = None
+        self.subscriptions = []
+        self.published = []
+        self.credentials = None
+        self.reconnect = None
+        self.connect_args = None
+        self.loop_retry = None
+        self.started = threading.Event()
+        self.done = threading.Event()
+
+    def username_pw_set(self, username, password=None):
+        self.credentials = (username, password)
+
+    def reconnect_delay_set(self, min_delay=1, max_delay=120):
+        self.reconnect = (min_delay, max_delay)
+
+    def connect_async(self, host, port, keepalive=60):
+        self.connect_args = (host, port, keepalive)
+        self.started.set()
+
+    def loop_forever(self, retry_first_connection=False):
+        self.loop_retry = retry_first_connection
+        self.done.wait(10)
+
+    def subscribe(self, topic, qos=0):
+        self.subscriptions.append((topic, qos))
+        return 0, len(self.subscriptions)
+
+    def disconnect(self):
+        self.done.set()
+
+    def publish(self, *args, **kwargs):
+        self.published.append((args, kwargs))
+        raise AssertionError('the marker subscriber must never publish')
+
+
+class MarkerConfigTests(unittest.TestCase):
+    def write_config(self, directory, data):
+        path = Path(directory)/'mqtt'
+        path.write_text(data if isinstance(data, str) else json.dumps(data))
+        return path
+
+    def test_parse_valid_and_optional_fields(self):
+        config = parse_config(json.dumps({
+            'host': '192.0.2.20', 'port': 1884, 'username': 'u', 'password': 'p',
+            'markers': [{
+                'topic': 'zigbee2mqtt/doorbell', 'field': 'action',
+                'values': ['single', 'double'], 'label': 'Doorbell', 'icon': 'bell',
+            }, {'topic': 'sensors/raw', 'label': 'Raw'}],
+        }))
+        self.assertEqual((config.host, config.port, config.username, config.password), ('192.0.2.20', 1884, 'u', 'p'))
+        self.assertEqual(len(config.rules), 2)
+        self.assertEqual((config.rules[0].field, config.rules[0].values), ('action', ('single', 'double')))
+        self.assertEqual((config.rules[1].field, config.rules[1].values, config.rules[1].icon),
+                         (None, None, 'marker'))
+        self.assertNotIn("password='p'", repr(config))
+
+    def test_malformed_config_never_echoes_password(self):
+        secret = 'supersecret-value'
+        bad = [
+            '{"host":"h","password":"%s","markers":[' % secret,
+            json.dumps({'host': '', 'password': secret, 'markers': [{'topic': 'a'}]}),
+            json.dumps({'host': 'h', 'port': 0, 'password': secret, 'markers': [{'topic': 'a'}]}),
+            json.dumps({'host': 'h', 'password': secret, 'markers': []}),
+            json.dumps({'host': 'h', 'password': secret, 'markers': [{'topic': 'a', 'field': 'action'}]}),
+            json.dumps({'host': 'h', 'password': secret,
+                        'markers': [{'topic': 'a', 'field': 'action', 'values': []}]}),
+            json.dumps({'host': 'h', 'password': secret, 'markers': [{'topic': 'a', 'values': ['x']}]}),
+            json.dumps({'host': 'h', 'password': secret,
+                        'markers': [{'topic': 'a', 'field': 'action', 'values': [{'bad': 1}]}]}),
+        ]
+        for text in bad:
+            with self.assertRaises(ConfigError) as caught:
+                parse_config(text)
+            self.assertNotIn(secret, str(caught.exception))
+            self.assertNotIn('h"', str(caught.exception))
+
+    def test_topic_matching(self):
+        self.assertTrue(topic_matches('zigbee2mqtt/doorbell', 'zigbee2mqtt/doorbell'))
+        self.assertTrue(topic_matches('sensors/+/state', 'sensors/kitchen/state'))
+        self.assertTrue(topic_matches('sensors/#', 'sensors/kitchen/state'))
+        self.assertFalse(topic_matches('sensors/+/state', 'sensors/kitchen/door'))
+        self.assertFalse(topic_matches('sensors/#', 'other/kitchen'))
+
+    def test_missing_malformed_file_and_viewer_startup(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        state = Path(directory.name)/'state'
+        cache = Path(directory.name)/'cache'
+        state.mkdir()
+        missing = Path(directory.name)/'missing-mqtt'
+        app = viewer.create_app(FakeCamera(), state, cache, 1024**2, '127.0.0.1',
+                                't.local', 'x', mqtt_credential=missing)
+        self.assertEqual(app.markers.status(), {'state': 'disabled', 'last': None})
+        app.markers.close()
+        app.live.close()
+
+        secret = 'supersecret-value'
+        bad_path = self.write_config(directory.name, '{"host":"broker.invalid","password":"%s","markers":[' % secret)
+        with self.assertLogs('tapo.mqtt', level='ERROR') as logs:
+            app = viewer.create_app(FakeCamera(), state, cache, 1024**2, '127.0.0.1',
+                                    't.local', 'x', mqtt_credential=bad_path)
+        output = ''.join(logs.output)
+        self.assertIn('disabled', output.lower())
+        self.assertNotIn(secret, output)
+        response = app.test_client().get('/status', headers={'Host': 't.local', 'X-MW-Origin': 'x'})
+        payload = response.get_json()
+        response.close()
+        self.assertEqual(payload['mqtt'], {'state': 'disabled', 'last': None})
+        body = json.dumps(payload)
+        self.assertNotIn(secret, body)
+        self.assertNotIn('broker.invalid', body)
+        response = app.test_client().get('/day/2026-12-28', headers={'Host': 't.local', 'X-MW-Origin': 'x'})
+        self.assertEqual(response.status_code, 200)
+        response.close()
+        app.markers.close()
+        app.live.close()
+
+    def test_broker_unreachable_does_not_block_start(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        index = viewer.Index(Path(directory.name)/'index.sqlite', FakeCamera())
+        path = self.write_config(directory.name, {
+            'host': '127.0.0.1', 'port': free_port(), 'username': 'u', 'password': 'supersecret-value',
+            'markers': [{'topic': 'zigbee2mqtt/doorbell', 'label': 'Doorbell'}],
+        })
+        service = MarkerService(index, path)
+        self.addCleanup(service.close)
+        started = time.monotonic()
+        service.start()
+        self.assertLess(time.monotonic()-started, 0.5)
+        time.sleep(0.3)
+        self.assertEqual(service.status()['state'], 'disconnected')
+        self.assertIsNone(service.status()['last'])
+        closed = time.monotonic()
+        service.close()
+        self.assertLess(time.monotonic()-closed, 3.0)
+
+
+class MarkerTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.index = viewer.Index(Path(self.directory.name)/'index.sqlite', FakeCamera())
+        self.config_path = Path(self.directory.name)/'mqtt'
+        self.config_path.write_text(json.dumps({
+            'host': '192.0.2.20', 'port': 1883, 'username': 'u', 'password': 'p',
+            'markers': [
+                {'topic': 'zigbee2mqtt/doorbell', 'field': 'action',
+                 'values': ['single', 'double'], 'label': 'Doorbell', 'icon': 'bell'},
+                {'topic': 'sensors/raw', 'label': 'Raw sensor', 'icon': 'sensor'},
+                {'topic': 'ha/+/button', 'label': 'Button', 'icon': 'door'},
+            ],
+        }))
+        self.now = [day_bounds('20261228')[0]+7200.0]
+
+        def clock():
+            return self.now[0]
+
+        self.client = FakeMqtt()
+        self.service = MarkerService(self.index, self.config_path,
+                                     client_factory=lambda config: self.client, clock=clock)
+        self.service.start()
+        self.assertTrue(self.client.started.wait(2.0))
+        self.client.on_connect(self.client, None, None, FakeReason(), None)
+        self.addCleanup(self.service.close)
+
+    def send(self, topic, payload, retain=False):
+        message = FakeMessage(topic, payload if isinstance(payload, bytes) else payload.encode(), retain)
+        self.client.on_message(self.client, None, message)
+
+    def stored(self, day=None):
+        day = day or dt.datetime.fromtimestamp(self.now[0], dt.timezone.utc).astimezone(
+            viewer.ZoneInfo(viewer.SITE_TIMEZONE)).date().isoformat()
+        return self.index.markers(day)
+
+    def test_filtering_subscriptions_retained_and_oversize(self):
+        self.assertEqual(self.service.status(), {'state': 'connected', 'last': None})
+        self.assertEqual(self.client.credentials, ('u', 'p'))
+        self.assertEqual(self.client.reconnect, (markers.RECONNECT_MIN, markers.RECONNECT_MAX))
+        self.assertTrue(self.client.loop_retry)
+        self.assertEqual({topic for topic, qos in self.client.subscriptions},
+                         {'zigbee2mqtt/doorbell', 'sensors/raw', 'ha/+/button'})
+        self.assertTrue(all(qos == 1 for _, qos in self.client.subscriptions))
+        self.assertEqual(self.client.published, [])
+
+        self.send('zigbee2mqtt/other', b'{"action":"single"}')
+        self.send('zigbee2mqtt/doorbell', b'{"action":"other"}')
+        self.send('zigbee2mqtt/doorbell', b'not json')
+        self.send('zigbee2mqtt/doorbell', b'{"action":"single","pad":"' + b'x'*5000 + b'"}')
+        self.send('zigbee2mqtt/doorbell', b'{"action":"single"}', retain=True)
+        self.assertEqual(self.stored(), [])
+
+        self.send('zigbee2mqtt/doorbell', b'{"action":"single"}')
+        self.now[0] += 4
+        self.send('zigbee2mqtt/doorbell', b'{"action":"double"}')
+        self.now[0] += 4
+        self.send('sensors/raw', b'open')
+        self.now[0] += 4
+        self.send('ha/hall/button', b'pressed')
+        self.assertEqual([(label, icon) for _, label, icon in self.stored()],
+                         [('Doorbell', 'bell'), ('Doorbell', 'bell'), ('Raw sensor', 'sensor'), ('Button', 'door')])
+        self.assertIsNotNone(self.service.status()['last'])
+        self.assertEqual(self.client.published, [])
+
+        count = len(self.client.subscriptions)
+        self.client.on_connect(self.client, None, None, FakeReason(), None)
+        self.assertEqual(len(self.client.subscriptions), count*2)
+
+    def test_dedupe_and_rate_bound(self):
+        self.send('zigbee2mqtt/doorbell', b'{"action":"single"}')
+        self.now[0] += 1
+        self.send('zigbee2mqtt/doorbell', b'{"action":"single"}')
+        self.now[0] += 1.9
+        self.send('zigbee2mqtt/doorbell', b'{"action":"single"}')
+        self.assertEqual(len(self.stored()), 1)
+        self.now[0] += 0.1
+        self.send('zigbee2mqtt/doorbell', b'{"action":"single"}')
+        self.assertEqual(len(self.stored()), 2)
+
+        # Different marker rules do not collapse into each other.
+        self.now[0] += 0.1
+        self.send('sensors/raw', b'open')
+        self.assertEqual(len(self.stored()), 3)
+
+        with mock.patch.object(markers, 'RATE_LIMIT', 3), \
+                mock.patch.object(markers, 'RATE_WINDOW', 60.0), \
+                mock.patch.object(markers, 'DEDUPE_SECONDS', 3.0):
+            service = MarkerService(self.index, self.config_path, clock=lambda: 0)
+            base = day_bounds('20261228')[0]+7200
+            results = [service.handle('zigbee2mqtt/doorbell', b'{"action":"single"}', now=base+i*4)
+                       for i in range(4)]
+            self.assertEqual([r is not None for r in results], [True, True, True, False])
+            self.assertIsNotNone(service.handle('zigbee2mqtt/doorbell', b'{"action":"single"}', now=base+61))
+        with mock.patch.object(markers, 'DAY_LIMIT', 2), \
+                mock.patch.object(markers, 'RATE_LIMIT', 100), \
+                mock.patch.object(markers, 'RATE_WINDOW', 1.0):
+            service = MarkerService(self.index, self.config_path, clock=lambda: 0)
+            base = day_bounds('20261228')[0]+7200
+            results = [service.handle('sensors/raw', b'x', now=base+i*10) for i in range(3)]
+            self.assertEqual([r is not None for r in results], [True, True, False])
+            self.assertIsNotNone(service.handle('sensors/raw', b'x', now=base+86400))
+
+    def test_retention_prunes_old_markers(self):
+        now = time.time()
+        old = now-31*86400
+        old_day = dt.datetime.fromtimestamp(old, dt.timezone.utc).astimezone(
+            viewer.ZoneInfo(viewer.SITE_TIMEZONE)).date().isoformat()
+        with self.index.lock, self.index.db:
+            self.index.db.execute('INSERT INTO marker VALUES(?,?,?,?)', (old_day, old, 'Old', 'marker'))
+        self.assertEqual(len(self.index.markers(old_day)), 1)
+        self.index.add_marker(now, 'New', 'bell')
+        self.assertEqual(self.index.markers(old_day), [])
+
+        oldest = (dt.date.fromisoformat(viewer.today())-dt.timedelta(days=viewer.KEEP_DAYS+2)).isoformat()
+        with self.index.lock, self.index.db:
+            self.index.db.execute('INSERT INTO marker VALUES(?,?,?,?)', (oldest, old, 'Ancient', 'marker'))
+        with mock.patch.object(self.index.camera, 'day', return_value=([], [], 0)):
+            self.assertIsNone(self.index.refresh(viewer.today()))
+        self.assertEqual(self.index.markers(oldest), [])
+
+    def test_api_markers_by_day_offline_and_empty_index(self):
+        app = viewer.create_app(FakeCamera(), self.directory.name, self.directory.name+'/cache', 1024**2,
+                                '127.0.0.1', 't.local', 'x')
+        self.addCleanup(app.markers.close)
+        self.addCleanup(app.live.close)
+        start, _ = day_bounds('20261228')
+        at = start+7200.5
+        app.index.add_marker(at, 'Front <door> & bell', 'bell')
+        headers = {'Host': 't.local', 'X-MW-Origin': 'x'}
+        client = app.test_client()
+        response = client.get('/day/2026-12-28', headers=headers)
+        data = response.get_json()
+        response.close()
+        markers_on_day = [event for event in data['events'] if event.get('marker')]
+        self.assertEqual(len(markers_on_day), 1)
+        self.assertEqual(markers_on_day[0], {
+            'start': at, 'end': at, 'kind': 'marker', 'marker': True,
+            'label': 'Front <door> & bell', 'icon': 'bell',
+        })
+        self.assertEqual(data['events'], sorted(data['events'], key=lambda item: item['start']))
+        response = client.get('/day/2026-12-29', headers=headers)
+        other = response.get_json()
+        response.close()
+        self.assertEqual([event for event in other['events'] if event.get('marker')], [])
+        response = client.get('/markers/2026-12-28', headers=headers)
+        self.assertEqual(len(response.get_json()['markers']), 1)
+        response.close()
+        self.assertEqual(client.get('/markers/not-a-day', headers=headers).status_code, 400)
+        status = client.get('/status', headers=headers).get_json()
+        self.assertEqual(status['mqtt'], {'state': 'disabled', 'last': None})
+        self.assertNotIn('192.0.2.20', json.dumps(status))
+
+        # Markers remain visible when the camera is offline for an uncached day.
+        offline_day = '2026-12-27'
+        offline_start, _ = day_bounds('20261227')
+        app.index.add_marker(offline_start+3600, 'Offline marker', 'bell')
+        app.index.camera.down = True
+        try:
+            response = client.get(f'/day/{offline_day}', headers=headers)
+            data = response.get_json()
+            response.close()
+        finally:
+            app.index.camera.down, app.index.camera.retry_at = False, 0
+        self.assertEqual(data['error'], 'offline')
+        self.assertEqual([event['label'] for event in data['events'] if event.get('marker')],
+                         ['Offline marker'])
+
+        # Markers also work when the camera index for the day is empty.
+        empty_day = '2026-12-26'
+        empty_start, _ = day_bounds('20261226')
+        app.index.add_marker(empty_start+1800, 'Empty index marker', 'sensor')
+        with mock.patch.object(app.index.camera, 'day', return_value=([], [], 0)):
+            response = client.get(f'/day/{empty_day}', headers=headers)
+            data = response.get_json()
+            response.close()
+        self.assertEqual(data['spans'], [])
+        self.assertEqual([event['label'] for event in data['events'] if event.get('marker')],
+                         ['Empty index marker'])
 
 
 if __name__ == '__main__':

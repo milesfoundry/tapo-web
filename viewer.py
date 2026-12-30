@@ -16,6 +16,7 @@ from flask import Flask, Response, abort, jsonify, request, send_file
 from cache import Cache
 from camera import SITE_TIMEZONE, day_bounds
 from live import Live
+from markers import MarkerService
 from media import Media, Piece, contains, plan, playlist
 from service import EXPORT, Camera, CameraError
 
@@ -41,10 +42,23 @@ class Index:
                 self.db.execute(f'CREATE TABLE IF NOT EXISTS {table}'
                                 '(day TEXT, start INTEGER, stop INTEGER, kind TEXT, PRIMARY KEY(day, start))')
             self.db.execute('CREATE TABLE IF NOT EXISTS seen(day TEXT PRIMARY KEY, at REAL, correction INTEGER)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS marker'
+                            '(day TEXT, at REAL, label TEXT, icon TEXT, PRIMARY KEY(day, at, label, icon))')
 
     def query(self, sql, *values):
         with self.lock:
             return self.db.execute(sql, values).fetchall()
+
+    def add_marker(self, at, label, icon):
+        day = dt.datetime.fromtimestamp(at, ZoneInfo(SITE_TIMEZONE)).date().isoformat()
+        oldest = (dt.date.fromisoformat(today())-dt.timedelta(days=KEEP_DAYS)).isoformat()
+        with self.lock, self.db:
+            self.db.execute('INSERT OR REPLACE INTO marker VALUES(?,?,?,?)', (day, float(at), label, icon))
+            self.db.execute('DELETE FROM marker WHERE day<?', (oldest,))
+        return day
+
+    def markers(self, day):
+        return self.query('SELECT at, label, icon FROM marker WHERE day=? ORDER BY at', day)
 
     def refresh(self, day):
         """Read a day from the camera when stale. Returns the error, if any."""
@@ -66,7 +80,7 @@ class Index:
                                         [(day, *row) for row in rows])
                 self.db.execute('INSERT OR REPLACE INTO seen VALUES(?,?,?)', (day, time.time(), correction))
                 oldest = (dt.date.fromisoformat(today())-dt.timedelta(days=KEEP_DAYS)).isoformat()
-                for table in ('rec', 'ev', 'seen'):
+                for table in ('rec', 'ev', 'seen', 'marker'):
                     self.db.execute(f'DELETE FROM {table} WHERE day<?', (oldest,))
         return None
 
@@ -87,19 +101,27 @@ def rss():
 
 
 def create_app(camera, state, cache_root, cache_bytes, gateway, host, origin, live=None,
-               origin_header=None):
+               origin_header=None, mqtt_credential=None):
     if origin_header is None:
         origin_header = os.environ.get('ORIGIN_HEADER') or 'X-MW-Origin'
+    if mqtt_credential is None:
+        credentials = os.environ.get('CREDENTIALS_DIRECTORY')
+        if credentials:
+            mqtt_credential = Path(credentials)/'mqtt'
     app = Flask(__name__, static_folder=None)
     cache = Cache(cache_root, cache_bytes)
     media = Media(camera, cache)
     index = Index(Path(state)/'index.sqlite', camera)
+    markers = MarkerService(index, mqtt_credential)
+    markers.start()
     exporting = threading.Semaphore(1)
     dates = {'at': 0.0, 'days': []}
     if live is None:
         live_root = Path(cache_root).parent / 'tapo-live'
         live = Live(camera, live_root)
     app.live = live
+    app.index = index
+    app.markers = markers
 
     @app.before_request
     def guard():
@@ -141,7 +163,7 @@ def create_app(camera, state, cache_root, cache_bytes, gateway, host, origin, li
     @app.get('/status')
     def status():
         return dict(camera=camera.status(), cache=cache.stats(), live=live.status(),
-                    rss=rss(), threads=threading.active_count())
+                    mqtt=markers.status(), rss=rss(), threads=threading.active_count())
 
     @app.get('/days')
     def days():
@@ -155,13 +177,20 @@ def create_app(camera, state, cache_root, cache_bytes, gateway, host, origin, li
                 error = exc.code
         return dict(days=dates['days'], error=error)
 
-    @app.get('/day/<day>')
-    def day_data(day):
+    def marker_events(day):
+        return [dict(start=at, end=at, kind='marker', marker=True, label=label, icon=icon)
+                for at, label, icon in index.markers(day)]
+
+    def valid_day(day):
         try:
             if dt.date.fromisoformat(day).isoformat() != day:
                 abort(400)
         except ValueError:
             abort(400)
+
+    @app.get('/day/<day>')
+    def day_data(day):
+        valid_day(day)
         error = index.refresh(day)
         start, end = day_bounds(day.replace('-', ''))
         seen = index.query('SELECT at, correction FROM seen WHERE day=?', day)
@@ -173,10 +202,17 @@ def create_app(camera, state, cache_root, cache_bytes, gateway, host, origin, li
             else:
                 spans.append([piece.start, stop])
         events = index.query('SELECT start, stop, kind FROM ev WHERE day=? ORDER BY start', day)
+        items = [dict(start=a, end=b, kind=k) for a, b, k in events]
+        items.extend(marker_events(day))
+        items.sort(key=lambda item: item['start'])
         return dict(start=start, end=end, spans=spans, error=error.code if error else None,
                     retry=error.retry if error else None, updated=seen[0][0] if seen else None,
-                    correction=seen[0][1] if seen else 0,
-                    events=[dict(start=a, end=b, kind=k) for a, b, k in events])
+                    correction=seen[0][1] if seen else 0, events=items)
+
+    @app.get('/markers/<day>')
+    def day_markers(day):
+        valid_day(day)
+        return dict(markers=marker_events(day))
 
     @app.get('/vod/<int:start>.m3u8')
     def vod(start):
@@ -320,6 +356,8 @@ def from_env():
     application = create_app(camera, os.environ['STATE_DIRECTORY'], os.environ['CACHE_DIRECTORY'],
                              int(os.environ.get('CACHE_MB', '160'))*1024**2,
                              os.environ['GATEWAY_IP'], os.environ['PUBLIC_HOST'], origin,
-                             origin_header=os.environ.get('ORIGIN_HEADER') or 'X-MW-Origin')
+                             origin_header=os.environ.get('ORIGIN_HEADER') or 'X-MW-Origin',
+                             mqtt_credential=credentials/'mqtt')
     atexit.register(application.live.close)
+    atexit.register(application.markers.close)
     return application

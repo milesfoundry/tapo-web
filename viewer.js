@@ -116,7 +116,15 @@ const KIND_ICONS = {
   vehicle: iconSvg('<path d="M5 16h14"/><path d="M6 16l1.5-5h9L18 16"/><circle cx="8" cy="17" r="1.5"/><circle cx="16" cy="17" r="1.5"/>'),
   pet: iconSvg('<circle cx="7" cy="9" r="1.6"/><circle cx="12" cy="7" r="1.6"/><circle cx="17" cy="9" r="1.6"/><path d="M7 16.5c0-3 2.2-5 5-5s5 2 5 5-2 3.5-5 3.5-5-.5-5-3.5z"/>'),
   face: iconSvg('<circle cx="12" cy="12" r="8"/><path d="M9 10h.01"/><path d="M15 10h.01"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0"/>'),
+  marker: iconSvg('<path d="M12 21s6-5.2 6-10a6 6 0 1 0-12 0c0 4.8 6 10 6 10z"/><circle cx="12" cy="11" r="2"/>'),
   unknown: iconSvg('<circle cx="12" cy="12" r="8"/><path d="M12 16h.01"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .8-1 1.7"/>'),
+};
+
+const MARKER_ICONS = {
+  bell: iconSvg('<path d="M18 16H6l1.5-2.5V10a4.5 4.5 0 0 1 9 0v3.5z"/><path d="M10 19a2 2 0 0 0 4 0"/>'),
+  door: iconSvg('<path d="M6 21V4h12v17"/><path d="M3 21h18"/><circle cx="15" cy="12" r="1"/>'),
+  sensor: iconSvg('<circle cx="12" cy="12" r="2.5"/><path d="M7.5 7.5a6.4 6.4 0 0 0 0 9"/><path d="M16.5 16.5a6.4 6.4 0 0 0 0-9"/>'),
+  marker: iconSvg('<path d="M12 21s6-5.2 6-10a6 6 0 1 0-12 0c0 4.8 6 10 6 10z"/><circle cx="12" cy="11" r="2"/>'),
 };
 
 function kindLabel(kind) {
@@ -126,6 +134,34 @@ function kindLabel(kind) {
 }
 function kindSvg(kind) {
   return KIND_ICONS[kind] || KIND_ICONS.unknown;
+}
+function markerSvg(icon) {
+  return MARKER_ICONS[icon] || MARKER_ICONS.marker;
+}
+function markerLabel(event) {
+  return event.label ? event.label : 'Marker';
+}
+function parseEvent(raw) {
+  const marker = Boolean(raw.marker) || raw.kind === 'marker';
+  const start = Number(raw.start);
+  const end = Number(raw.end);
+  return {
+    start,
+    end: Number.isFinite(end) ? end : start,
+    kind: marker ? 'marker' : String(raw.kind || 'unknown'),
+    marker,
+    label: marker && typeof raw.label === 'string' ? raw.label : '',
+    icon: marker && typeof raw.icon === 'string' ? raw.icon : 'marker',
+  };
+}
+function validEvent(event) {
+  return Number.isFinite(event.start) && Number.isFinite(event.end)
+    && (event.marker ? event.end >= event.start : event.end > event.start);
+}
+function eventsSignature(events) {
+  return JSON.stringify(events.map((event) => [
+    event.start, event.end, event.kind, event.marker ? 1 : 0, event.label, event.icon,
+  ]));
 }
 
 const dateTimeFmt = new Intl.DateTimeFormat('en-GB', {
@@ -234,6 +270,9 @@ let waitingActive = false;
 let slowTimer = 0;
 let slowChecking = false;
 let slowWatchGen = 0;
+let markerSig = '';
+let markerController = null;
+const MARKER_POLL_MS = 10000;
 
 // Live view state
 let liveMode = false;
@@ -348,6 +387,9 @@ const timeline = mountTimeline(timelineEl, {
   },
   onCommit(t) {
     commitTimeline(t);
+  },
+  onMarker(event) {
+    selectMarker(event);
   },
 });
 timeline.setLoading(true);
@@ -538,7 +580,7 @@ function updateNowUI() {
   }
   const span = spanAt(now);
   const inFootage = Boolean(span);
-  const showGap = !inFootage && day.spans.length > 0 && !loadingDay && !blockingState;
+  const showGap = !inFootage && dayLoaded && !loadingDay && !blockingState;
   gapVisible = showGap;
   gapBanner.hidden = !showGap;
   if (showGap) {
@@ -708,8 +750,37 @@ function renderEvents() {
   for (const event of rows) {
     const card = document.createElement('button');
     card.type = 'button';
-    card.className = 'event-card';
     card.dataset.start = String(event.start);
+    if (event.marker) {
+      card.className = 'event-card is-marker';
+      card.dataset.kind = 'marker';
+      card.setAttribute('aria-label', `${markerLabel(event)} marker at ${formatClock(event.start)}`);
+      card.innerHTML = `
+        <span class="event-thumb marker-thumb">
+          <span class="thumb-placeholder marker-glyph">${markerSvg(event.icon)}</span>
+        </span>
+        <span class="event-meta">
+          <span class="event-title">
+            <span class="event-dot"></span>
+            <span class="event-icon">${markerSvg(event.icon)}</span>
+            <span class="event-kind"></span>
+          </span>
+          <span class="event-sub">
+            <span class="event-time">${formatClock(event.start)}</span>
+            <span class="event-duration">Marker</span>
+          </span>
+        </span>`;
+      card.querySelector('.event-kind').textContent = markerLabel(event);
+      card.addEventListener('click', (e) => {
+        if (e.detail > 0) card.blur();
+        selectMarker(event);
+      });
+      eventsList.append(card);
+      cardByEvent.set(event, card);
+      continue;
+    }
+    card.className = 'event-card';
+    card.dataset.kind = event.kind;
     card.setAttribute('aria-label', `${kindLabel(event.kind)} event at ${formatClock(event.start)}, ${formatDuration(event.end - event.start)}`);
     card.innerHTML = `
       <span class="event-thumb">
@@ -720,13 +791,14 @@ function renderEvents() {
         <span class="event-title">
           <span class="event-dot" style="background:${kindColor(event.kind)}"></span>
           <span class="event-icon">${kindSvg(event.kind)}</span>
-          <span class="event-kind">${kindLabel(event.kind)}</span>
+          <span class="event-kind"></span>
         </span>
         <span class="event-sub">
           <span class="event-time">${formatClock(event.start)}</span>
           <span class="event-duration">${formatDuration(event.end - event.start)}</span>
         </span>
       </span>`;
+    card.querySelector('.event-kind').textContent = kindLabel(event.kind);
     const thumb = card.querySelector('img');
     const placeholder = card.querySelector('.thumb-placeholder');
     card.addEventListener('click', (e) => {
@@ -749,6 +821,16 @@ function selectEvent(event) {
   const card = cardByEvent.get(event);
   if (card && activeTab === 'events') card.scrollIntoView({ block: 'nearest' });
   scheduleSeek(event.start, { play: true, reveal: true, syncTimeline: true, delay: DEBOUNCE });
+}
+
+function selectMarker(event) {
+  gapResumePlay = false;
+  playing = true;
+  updateNowUI();
+  updateTransportUI();
+  const card = cardByEvent.get(event);
+  if (card && activeTab === 'events') card.scrollIntoView({ block: 'nearest' });
+  scheduleSeek(event.start - 10, { play: true, reveal: true, syncTimeline: true, delay: DEBOUNCE });
 }
 
 function sleep(ms) {
@@ -1537,6 +1619,45 @@ function goToDay(dateStr) {
   loadDay(dateStr);
 }
 
+async function pollMarkers() {
+  if (!dayLoaded || loadingDay || liveMode || document.hidden || !currentDate) return;
+  if (markerController) return;
+  const date = currentDate;
+  const gen = dayGen;
+  const controller = new AbortController();
+  markerController = controller;
+  try {
+    const response = await fetch(`/markers/${encodeURIComponent(date)}`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) return;
+    const data = await response.json();
+    if (gen !== dayGen || date !== currentDate || liveMode) return;
+    const markers = (Array.isArray(data.markers) ? data.markers : [])
+      .map(parseEvent)
+      .filter(validEvent)
+      .sort((a, b) => a.start - b.start);
+    const cameraEvents = day.events.filter((event) => !event.marker);
+    const next = [...cameraEvents, ...markers].sort((a, b) => a.start - b.start);
+    const sig = eventsSignature(next);
+    if (sig === markerSig) return;
+    markerSig = sig;
+    day.events = next;
+    allEvents = next;
+    populateFilter();
+    visibleEvents = allEvents.filter((event) => !currentFilter || event.kind === currentFilter);
+    timeline.setEvents(visibleEvents);
+    renderEvents();
+    updateNowUI();
+    kickThumbs();
+  } catch {
+    /* marker polling is best effort */
+  } finally {
+    if (markerController === controller) markerController = null;
+  }
+}
+
 async function loadDay(dateStr) {
   if (!validDate(dateStr)) return;
   const resumePlay = liveMode;
@@ -1566,6 +1687,11 @@ async function loadDay(dateStr) {
   hideState();
   hideNotice();
   clearEvents();
+  markerSig = '';
+  if (markerController) {
+    markerController.abort();
+    markerController = null;
+  }
   allEvents = [];
   visibleEvents = [];
   player.unload();
@@ -1594,9 +1720,10 @@ async function loadDay(dateStr) {
       .filter((span) => Number.isFinite(span[0]) && Number.isFinite(span[1]) && span[1] > span[0])
       .sort((a, b) => a[0] - b[0]);
     const events = (Array.isArray(data.events) ? data.events : [])
-      .map((event) => ({ start: Number(event.start), end: Number(event.end), kind: String(event.kind || 'unknown') }))
-      .filter((event) => Number.isFinite(event.start) && Number.isFinite(event.end) && event.end > event.start)
+      .map(parseEvent)
+      .filter(validEvent)
       .sort((a, b) => a.start - b.start);
+    markerSig = eventsSignature(events);
     day = {
       start,
       end,
@@ -1826,7 +1953,12 @@ filterMenu.addEventListener('keydown', (event) => {
 function stepEvent(direction) {
   const base = liveMode ? clampTime(liveWallNow()) : now;
   const event = direction < 0 ? findPrevEvent(base) : findNextEvent(base);
-  if (event) scheduleSeek(event.start, { play: liveMode || playing, reveal: true, syncTimeline: true, delay: DEBOUNCE });
+  if (!event) return;
+  if (event.marker) {
+    selectMarker(event);
+    return;
+  }
+  scheduleSeek(event.start, { play: liveMode || playing, reveal: true, syncTimeline: true, delay: DEBOUNCE });
 }
 prevEventBtn.addEventListener('click', () => stepEvent(-1));
 nextEventBtn.addEventListener('click', () => stepEvent(1));
@@ -1880,7 +2012,10 @@ liveMuteBtn.addEventListener('click', () => {
 liveFullscreenBtn.addEventListener('click', () => toggleFullscreen());
 
 document.addEventListener('visibilitychange', () => {
-  if (!liveMode) return;
+  if (!liveMode) {
+    if (!document.hidden) pollMarkers();
+    return;
+  }
   if (document.hidden) {
     clearLiveHide();
     liveHideTimer = window.setTimeout(() => {
@@ -2034,3 +2169,4 @@ updateTransportUI();
 fitFrame();
 loadDays();
 loadDay(currentDate);
+window.setInterval(pollMarkers, MARKER_POLL_MS);

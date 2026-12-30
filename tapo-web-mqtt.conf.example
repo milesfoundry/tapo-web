@@ -1,0 +1,14 @@
+# Optional drop-in for tapo-web@.service: enables MQTT event markers.
+# Install as /etc/systemd/system/tapo-web@.service.d/mqtt.conf (mode 0644).
+# The base unit still works without this file.
+#
+# Create the encrypted credential first, for example:
+#   systemd-creds encrypt --name=mqtt - /etc/credstore.encrypted/tapo-web-mqtt < mqtt.json
+#
+# Example mqtt.json (documentation values only):
+# {"host":"192.0.2.20","port":1883,"username":"tapo-web","password":"secret",
+#  "markers":[{"topic":"zigbee2mqtt/doorbell","field":"action",
+#              "values":["single","double","long"],"label":"Doorbell","icon":"bell"}]}
+[Service]
+LoadCredentialEncrypted=mqtt:/etc/credstore.encrypted/tapo-web-mqtt
+ExecStartPre=/usr/bin/install -o 10001 -g 10001 -m 0400 %d/mqtt /run/tapo-web-%i/secrets/mqtt

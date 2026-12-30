@@ -15,6 +15,7 @@ export const KIND_COLORS = {
   vehicle: 'hsl(205 85% 55%)',
   pet: 'hsl(320 65% 62%)',
   face: 'hsl(265 70% 65%)',
+  marker: 'hsl(180 72% 45%)',
 };
 export const KIND_FALLBACK = 'hsl(0 0% 55%)';
 export function kindColor(kind) {
@@ -176,7 +177,7 @@ export function mountTimeline(root, callbacks = {}) {
   }
   function updateEmpty() {
     if (!emptyEl) return;
-    emptyEl.hidden = loading || spans.length > 0;
+    emptyEl.hidden = loading || spans.length > 0 || events.some((event) => event.marker);
   }
 
   function setScrollTop(value) {
@@ -269,6 +270,7 @@ export function mountTimeline(root, callbacks = {}) {
     const blockW = Math.max(12, Math.min(40, W - 16));
     const blockX = Math.round((W - blockW) / 2);
     for (const event of events) {
+      if (event.marker) continue;
       if (event.end <= start || event.start >= end) continue;
       const a = Math.max(event.start, start);
       const b = Math.min(event.end, end);
@@ -341,6 +343,42 @@ export function mountTimeline(root, callbacks = {}) {
         ctx.fillStyle = '#d0d0d0';
         const labelY = clamp(y, 7, H - 7);
         ctx.fillText(fmtHM(t), 15, labelY + 0.5);
+      }
+    }
+
+    // Event markers are instant points: a distinct cyan diamond with an outline.
+    for (const event of events) {
+      if (!event.marker) continue;
+      if (event.start < start || event.start > end) continue;
+      const y = timeToContentY(event.start) - st;
+      if (y < -12 || y > H + 12) continue;
+      const x = W / 2;
+      const size = 7;
+      ctx.beginPath();
+      ctx.moveTo(x, y - size);
+      ctx.lineTo(x + size, y);
+      ctx.lineTo(x, y + size);
+      ctx.lineTo(x - size, y);
+      ctx.closePath();
+      ctx.fillStyle = kindColor('marker');
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      if (level.kind !== 'overview' && W >= 120) {
+        const label = String(event.label || 'Marker');
+        ctx.font = '600 10px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        let text = label;
+        const maxWidth = Math.max(0, W - (x + size + 5) - 4);
+        while (text.length > 1 && maxWidth > 0 && ctx.measureText(text).width > maxWidth) {
+          text = text.slice(0, -1);
+        }
+        if (maxWidth >= 8) {
+          ctx.fillStyle = '#e0ffff';
+          ctx.fillText(text, x + size + 5, y + 0.5);
+        }
       }
     }
     updateHandlebar();
@@ -454,12 +492,40 @@ export function mountTimeline(root, callbacks = {}) {
     scheduleDraw();
   }
 
+  function markerAt(localX, localY) {
+    let found = null;
+    let best = Infinity;
+    for (const event of events) {
+      if (!event.marker) continue;
+      const eventY = timeToContentY(event.start) - scrollEl.scrollTop;
+      if (eventY < -12 || eventY > height + 12) continue;
+      if (Math.abs(localX - width / 2) > 28 || Math.abs(localY - eventY) > 14) continue;
+      const distance = Math.abs(localY - eventY);
+      if (distance < best) {
+        best = distance;
+        found = event;
+      }
+    }
+    return found;
+  }
+
   function onTimelineClick(e) {
     if (performance.now() < suppressClickUntil) return;
     if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
     if (width <= 0 || height <= 0) return;
     const rect = root.getBoundingClientRect();
     const localY = clamp(e.clientY - rect.top, 0, height);
+    const localX = e.clientX - rect.left;
+    const marker = markerAt(localX, localY);
+    if (marker) {
+      followEnabled = true;
+      currentTime = clampTime(marker.start);
+      updateHandlebar();
+      updateAria();
+      if (callbacks.onMarker) callbacks.onMarker(marker);
+      else callbacks.onCommit?.(currentTime, 'click');
+      return;
+    }
     const contentY = scrollEl.scrollTop + localY;
     const t = clampTime(contentYToTime(contentY));
     followEnabled = true;
@@ -586,6 +652,25 @@ export function mountTimeline(root, callbacks = {}) {
     window.addEventListener('resize', resize);
   }
 
+  function parseEvents(list) {
+    return (Array.isArray(list) ? list : [])
+      .map((ev) => {
+        const start = Number(ev.start);
+        const end = Number(ev.end);
+        const marker = Boolean(ev.marker);
+        return {
+          start,
+          end: Number.isFinite(end) ? end : start,
+          kind: marker ? 'marker' : (ev.kind || 'unknown'),
+          marker,
+          label: marker && typeof ev.label === 'string' ? ev.label : '',
+          icon: marker && typeof ev.icon === 'string' ? ev.icon : 'marker',
+        };
+      })
+      .filter((ev) => Number.isFinite(ev.start) && Number.isFinite(ev.end)
+        && (ev.marker ? ev.end >= ev.start : ev.end > ev.start));
+  }
+
   const api = {
     setData(data) {
       const nextStart = Number(data.start);
@@ -601,9 +686,7 @@ export function mountTimeline(root, callbacks = {}) {
       spans = (Array.isArray(data.spans) ? data.spans : [])
         .map((s) => [Math.max(start, Number(s[0])), Math.min(end, Number(s[1]))])
         .filter((s) => Number.isFinite(s[0]) && Number.isFinite(s[1]) && s[1] > s[0]);
-      events = (Array.isArray(data.events) ? data.events : [])
-        .map((ev) => ({ start: Number(ev.start), end: Number(ev.end), kind: ev.kind || 'unknown' }))
-        .filter((ev) => Number.isFinite(ev.start) && Number.isFinite(ev.end) && ev.end > ev.start);
+      events = parseEvents(data.events);
       currentTime = clampTime(Number.isFinite(currentTime) ? currentTime : start);
       resolvePps();
       updateSpacer();
@@ -614,9 +697,8 @@ export function mountTimeline(root, callbacks = {}) {
       draw();
     },
     setEvents(nextEvents) {
-      events = (Array.isArray(nextEvents) ? nextEvents : [])
-        .map((ev) => ({ start: Number(ev.start), end: Number(ev.end), kind: ev.kind || 'unknown' }))
-        .filter((ev) => Number.isFinite(ev.start) && Number.isFinite(ev.end) && ev.end > ev.start);
+      events = parseEvents(nextEvents);
+      updateEmpty();
       draw();
     },
     setLoading(value) {

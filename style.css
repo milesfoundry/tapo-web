@@ -786,6 +786,28 @@ svg { display: block; }
 .event-time { font-size: 12px; font-weight: 500; color: #e5e5e5; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .event-duration { font-size: 12px; color: #a3a3a3; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
+/* MQTT event markers: distinct cyan cards, visible labels on every layout. */
+.event-card.is-marker .event-thumb,
+.event-card.is-marker .marker-thumb {
+  background: #0c2528;
+}
+.event-card.is-marker .event-thumb::after { border-color: rgba(72, 209, 214, .28); }
+.event-card.is-marker:hover .event-thumb::after { border-color: rgba(72, 209, 214, .55); }
+.event-card.is-marker .marker-glyph { color: hsl(180 72% 58%); }
+.event-card.is-marker .event-dot { background: hsl(180 72% 45%); }
+.event-card.is-marker .event-icon { background: hsl(184 60% 30%); }
+.event-card.is-marker .event-kind {
+  display: inline;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 550;
+  color: hsl(180 80% 72%);
+}
+.event-card.is-marker .event-duration { color: hsl(180 45% 65%); }
+
 /* Timeline */
 
 .timeline {

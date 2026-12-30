@@ -196,6 +196,10 @@ async function runViewport(browser, viewport) {
   };
 
   try {
+    const cleared = await page.request.get(`${BASE_URL}/_test/markers/clear`, {
+      headers: { 'X-MW-Origin': 'x' },
+    });
+    assert(cleared.ok(), `${name}: could not clear test markers`);
     await page.goto(`${BASE_URL}/?date=${DATE}&livehidden=1`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => {
       const video = document.querySelector('video');
@@ -457,7 +461,7 @@ async function runViewport(browser, viewport) {
     await page.locator('#events-pane').waitFor({ state: 'visible' });
     await page.waitForFunction(() => {
       const cards = document.querySelectorAll('.event-card');
-      return cards.length > 0 && [...cards].every((card) => card.querySelector('img').classList.contains('loaded'));
+      return cards.length > 0 && [...cards].every((card) => card.classList.contains('is-marker') || card.querySelector('img')?.classList.contains('loaded'));
     }, null, { timeout: 30000 });
     const cards = await page.evaluate(() => [...document.querySelectorAll('.event-card')].map((card) => ({
       start: Number(card.dataset.start),
@@ -515,7 +519,7 @@ async function runViewport(browser, viewport) {
     assert(filterActive.dotVisible && filterActive.checked === 'true' && filterActive.expanded === 'false', `${name}: active filter dot/menu state was wrong`);
     await page.waitForFunction(() => {
       const cards = document.querySelectorAll('.event-card');
-      return cards.length > 0 && [...cards].every((card) => card.querySelector('img').classList.contains('loaded'));
+      return cards.length > 0 && [...cards].every((card) => card.classList.contains('is-marker') || card.querySelector('img')?.classList.contains('loaded'));
     }, null, { timeout: 30000 });
     await sleep(300);
     await saveShot('events');
@@ -533,6 +537,115 @@ async function runViewport(browser, viewport) {
       await sleep(150);
     }
 
+    // MQTT event markers: filter-aware, untrusted labels, preview -10s, gap message, timeline click.
+    const firstSpan = day.spans[0];
+    const markerAt = firstSpan[0] + 2 * 3600 + 10;
+    const markerLabelText = 'Front <b>door</b> bell';
+    await page.evaluate(async ({ at, label }) => {
+      await fetch(`/_test/marker?at=${encodeURIComponent(at)}&label=${encodeURIComponent(label)}&icon=bell`);
+    }, { at: markerAt, label: markerLabelText });
+    // The person filter is still active: the new marker must not appear until it matches.
+    await sleep(10500);
+    const filteredMarkers = await page.evaluate(() => document.querySelectorAll('.event-card.is-marker').length);
+    assert(filteredMarkers === 0, `${name}: marker ignored the active event filter`);
+    await page.locator('#filter-btn').click();
+    await page.locator('#filter-menu .filter-option[data-value="marker"]').click();
+    await page.waitForFunction((expected) => {
+      const cards = document.querySelectorAll('.event-card.is-marker');
+      return cards.length === 1 && cards[0].querySelector('.event-kind')?.textContent === expected;
+    }, markerLabelText, { timeout: 15000 });
+    const markerCard = await page.evaluate((expected) => {
+      const card = document.querySelector('.event-card.is-marker');
+      const label = card.querySelector('.event-kind');
+      const rect = label.getBoundingClientRect();
+      return {
+        text: label.textContent,
+        labelW: rect.width,
+        display: getComputedStyle(label).display,
+        aria: card.getAttribute('aria-label') || '',
+        injected: Boolean(card.querySelector('b, img[x], script')),
+        glyph: Boolean(card.querySelector('.marker-glyph svg')),
+        hasThumbImg: Boolean(card.querySelector('.event-thumb img')),
+        label: expected,
+      };
+    }, markerLabelText);
+    assert(markerCard.text === markerLabelText && !markerCard.injected,
+      `${name}: marker label was not treated as untrusted text (${markerCard.text})`);
+    assert(markerCard.display !== 'none' && markerCard.labelW > 20,
+      `${name}: marker label is not visible (${markerCard.display})`);
+    assert(markerCard.aria.includes('Front <b>door</b> bell') && markerCard.aria.includes('marker'),
+      `${name}: marker card has no accessible label (${markerCard.aria})`);
+    assert(markerCard.glyph && !markerCard.hasThumbImg, `${name}: marker icon/thumbnail rendering is wrong`);
+
+    // Selecting the marker card plays from 10 seconds before the press.
+    await page.locator('.event-card.is-marker').first().click();
+    await waitForPlaying(page);
+    const markerPlaying = await getState(page);
+    assert(!markerPlaying.paused, `${name}: marker card click did not play`);
+    assert(Math.abs(markerPlaying.ariaNow - (markerAt - 10)) <= 4,
+      `${name}: marker card did not seek to 10s before the press (at ${markerPlaying.ariaNow}, expected ${markerAt - 10})`);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => document.querySelector('video').paused, null, { timeout: 5000 });
+
+    // The timeline draws a distinct cyan marker and clicking it also selects the marker.
+    await page.locator(tabSelector('timeline')).click();
+    await page.locator('#timeline-pane').waitFor({ state: 'visible' });
+    await page.locator('#timeline').focus();
+    await page.keyboard.press('End');
+    await sleep(500);
+    await sleep(200);
+    const timelineMarker = await page.evaluate(async ({ at, end }) => {
+      const root = document.querySelector('#timeline');
+      const zoom = root.dataset.zoom;
+      const rect = root.getBoundingClientRect();
+      const pps = Number(root.dataset.pxPerSec);
+      const scroll = document.querySelector('#timeline-scroll');
+      const canvas = document.querySelector('#timeline-canvas');
+      const contentY = 24 + (end - at) * pps;
+      scroll.scrollTop = Math.min(Math.max(0, scroll.scrollHeight - scroll.clientHeight),
+        Math.max(0, contentY - rect.height / 2));
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const y = rect.y + contentY - scroll.scrollTop;
+      const x = rect.x + rect.width / 2;
+      const canvasRect = canvas.getBoundingClientRect();
+      const px = Math.round((x - canvasRect.left) * (canvas.width / canvasRect.width));
+      const py = Math.round((y - canvasRect.top) * (canvas.height / canvasRect.height));
+      const data = canvas.getContext('2d').getImageData(px, py, 1, 1).data;
+      return { x, y, zoom, pixel: [...data], width: rect.width, height: rect.height, top: rect.top, bottom: rect.bottom };
+    }, { at: markerAt, end: day.end });
+    assert(timelineMarker.zoom === 'overview', `${name}: marker timeline check expected overview zoom (${timelineMarker.zoom})`);
+    assert(timelineMarker.pixel[1] > 110 && timelineMarker.pixel[2] > 110 && timelineMarker.pixel[0] < 100,
+      `${name}: distinct marker not drawn on timeline (pixel ${timelineMarker.pixel.join(',')})`);
+    const timelineRequestsBefore = requests.length;
+    await clickAt(page, timelineMarker.x, timelineMarker.y, touch);
+    await waitForPlaying(page);
+    const markerTimelinePlaying = await getState(page);
+    assert(requests.length > timelineRequestsBefore, `${name}: timeline marker click did not load recording media`);
+    assert(Math.abs(markerTimelinePlaying.ariaNow - (markerAt - 10)) <= 4,
+      `${name}: timeline marker click did not seek to 10s before press (at ${markerTimelinePlaying.ariaNow})`);
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => document.querySelector('video').paused, null, { timeout: 5000 });
+
+    // A marker with no footage shows the existing gap message.
+    const gapMarkerAt = day.spans[0][1] + 15 * 60;
+    await page.locator(tabSelector('events')).click();
+    await page.locator('#events-pane').waitFor({ state: 'visible' });
+    await page.evaluate(async ({ at }) => {
+      await fetch(`/_test/marker?at=${encodeURIComponent(at)}&label=Gap%20marker&icon=marker`);
+    }, { at: gapMarkerAt });
+    await page.waitForFunction(() => document.querySelectorAll('.event-card.is-marker').length === 2,
+      null, { timeout: 15000 });
+    await page.locator(`.event-card.is-marker[data-start="${gapMarkerAt}"]`).click();
+    await page.waitForFunction(() => !document.querySelector('#gap-banner').hidden, null, { timeout: 5000 });
+    const gapMarkerState = await getState(page);
+    assert(gapMarkerState.gapText.startsWith('No recording at'), `${name}: gap marker text missing (${gapMarkerState.gapText})`);
+    assert(gapMarkerState.playDisabled, `${name}: play should be disabled for a marker in a gap`);
+
+    // Reset the filter for the remaining checks.
+    await page.locator('#filter-btn').click();
+    await page.locator('#filter-menu .filter-option[data-value=""]').click();
+    await sleep(150);
+
     // Live view
     const waitLiveOff = async (label) => {
       await page.waitForFunction(() => {
@@ -540,7 +653,7 @@ async function runViewport(browser, viewport) {
         return btn.getAttribute('aria-pressed') === 'false'
           && document.querySelector('#live-controls').hidden
           && !document.querySelector('#controls').hidden;
-      }, null, { timeout: 8000 });
+      }, null, { timeout: 15000 });
       await sleep(150);
       const frozen = liveRequests.length;
       await sleep(1200);

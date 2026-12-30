@@ -5,6 +5,7 @@ import os
 import subprocess
 import time
 
+from flask import request
 from pytapo.media_stream._utils import StreamType  # noqa: F401  warm import before short timeouts
 from service import Camera, CameraError
 import viewer
@@ -429,6 +430,20 @@ def app():
     @application.get('/_test/online')
     def _online():
         camera.down, camera.retry_at = False, 0
+        return 'ok'
+
+    @application.get('/_test/marker')
+    def _marker():
+        at = float(request.args['at'])
+        label = request.args.get('label', 'Doorbell')
+        icon = request.args.get('icon', 'bell')
+        application.index.add_marker(at, label, icon)
+        return 'ok'
+
+    @application.get('/_test/markers/clear')
+    def _clear_markers():
+        with application.index.lock, application.index.db:
+            application.index.db.execute('DELETE FROM marker')
         return 'ok'
 
     return application

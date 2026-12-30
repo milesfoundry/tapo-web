@@ -5,6 +5,7 @@
 !media.py
 !cache.py
 !live.py
+!markers.py
 !index.html
 !icon.svg
 !manifest.webmanifest

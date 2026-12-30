@@ -9,7 +9,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir gunicorn==27.0.1 'flask>=3.1,<4' pytapo==3.4.46
+RUN pip install --no-cache-dir gunicorn==27.0.1 'flask>=3.1,<4' pytapo==3.4.46 paho-mqtt==2.2.0
 
 # Set after the large layers so changing these never re-downloads ffmpeg.
 ENV CACHE_DIRECTORY=/tmp/tapo-web \
