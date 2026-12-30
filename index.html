@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>tapo-web</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app" id="app" data-tab="timeline">
+  <header class="topbar" role="banner">
+    <h1 class="brand">tapo-web</h1>
+    <button type="button" class="btn" id="prev-day" aria-label="Previous day" title="Previous day">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+      <span class="label">Prev day</span>
+    </button>
+    <div class="date-wrap" id="date-wrap">
+      <button type="button" class="btn date-btn" id="date-btn" aria-haspopup="dialog" aria-expanded="false" aria-label="Recording date" title="Choose recording date">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4"/><path d="M8 3v4"/><path d="M3 10h18"/></svg>
+        <span class="date-text" id="date-label">Today</span>
+      </button>
+      <div class="calendar" id="calendar" role="dialog" aria-label="Choose recording date" hidden>
+        <div class="calendar-head">
+          <button type="button" class="icon-btn cal-nav" id="cal-prev" aria-label="Previous month" title="Previous month">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <strong class="cal-month" id="cal-month" aria-live="polite"></strong>
+          <button type="button" class="icon-btn cal-nav" id="cal-next" aria-label="Next month" title="Next month">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
+        </div>
+        <div class="cal-weekdays" aria-hidden="true"><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span><span>Su</span></div>
+        <div class="cal-grid" id="cal-grid"></div>
+      </div>
+    </div>
+    <button type="button" class="btn" id="next-day" aria-label="Next day" title="Next day">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+      <span class="label">Next day</span>
+    </button>
+    <div class="event-nav">
+      <button type="button" class="btn" id="prev-event" aria-label="Previous event" title="Previous event" data-tooltip="Previous event" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 20L9 12l10-8z"/><path d="M5 19V5"/></svg>
+      </button>
+      <button type="button" class="btn" id="next-event" aria-label="Next event" title="Next event" data-tooltip="Next event" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4l10 8-10 8z"/><path d="M19 5v14"/></svg>
+      </button>
+    </div>
+    <div class="filter-wrap">
+      <button type="button" class="btn filter-btn" id="filter-btn" aria-label="Event type filter" aria-haspopup="menu" aria-expanded="false" title="Event type filter">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 3H2l8 9.46V19l4 2v-8.54z"/></svg>
+        <span class="label filter-label" id="filter-label">All types</span>
+        <span class="filter-dot" id="filter-dot" hidden></span>
+      </button>
+      <div class="filter-menu" id="filter-menu" role="menu" aria-label="Event type filter" hidden></div>
+    </div>
+    <a class="btn" id="download" download aria-disabled="true" title="Download clip">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
+      <span class="label">Download</span>
+    </a>
+    <button type="button" class="btn live-btn" id="live-btn" aria-label="Live view" aria-pressed="false" title="Live (L)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7.5"/><path d="M2.5 12h3"/><path d="M18.5 12h3"/><path d="M12 2.5v3"/><path d="M12 18.5v3"/></svg>
+      <span class="label">Live</span>
+      <span class="live-btn-dot" id="live-btn-dot" hidden></span>
+    </button>
+    <div class="topbar-spacer"></div>
+    <nav class="tabs desktop-tabs" role="tablist" aria-label="View">
+      <button type="button" class="tab" role="tab" id="tab-timeline-desktop" data-tab="timeline" aria-selected="true" aria-controls="timeline-pane">Timeline</button>
+      <button type="button" class="tab" role="tab" id="tab-events-desktop" data-tab="events" aria-selected="false" aria-controls="events-pane">Events</button>
+    </nav>
+  </header>
+
+  <main class="content">
+    <section class="player-region" id="player-region" aria-label="Recording player">
+      <div class="player-frame" id="player-frame">
+        <video id="video" playsinline webkit-playsinline preload="auto" disablepictureinpicture disableremoteplayback tabindex="-1" aria-label="Recording"></video>
+
+        <div class="spinner" id="spinner" hidden role="status">
+          <div class="spinner-ring" aria-hidden="true"></div>
+          <span class="spinner-text" id="spinner-text">Loading…</span>
+        </div>
+
+        <div class="state" id="state" hidden>
+          <div class="state-icon" id="state-icon" aria-hidden="true"></div>
+          <h2 class="state-title" id="state-title"></h2>
+          <p class="state-detail" id="state-detail"></p>
+          <button type="button" class="btn state-retry" id="state-retry" hidden>Retry</button>
+        </div>
+
+        <div class="gap-banner" id="gap-banner" hidden>
+          <div class="gap-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6l4 2"/></svg>
+          </div>
+          <div class="gap-copy">
+            <strong id="gap-title">No recording at this time</strong>
+          </div>
+          <button type="button" class="btn gap-jump" id="gap-jump">Jump to nearest footage</button>
+        </div>
+
+        <div class="notice" id="notice" hidden>
+          <span id="notice-text"></span>
+          <button type="button" class="btn btn-small" id="notice-retry">Retry</button>
+        </div>
+        <div class="slow-notice" id="slow-notice" role="status" hidden>Slow camera link</div>
+
+        <div class="controls" id="controls" aria-label="Player controls">
+          <button type="button" class="ctrl-btn" id="mute" aria-label="Mute" title="Mute (m)">
+            <svg class="icon-vol-on" viewBox="0 0 24 24" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+            <svg class="icon-vol-off" viewBox="0 0 24 24" aria-hidden="true" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M22 9l-6 6"/><path d="M16 9l6 6"/></svg>
+          </button>
+          <input type="range" class="volume" id="volume" min="0" max="1" step="0.02" value="1" aria-label="Volume">
+          <button type="button" class="ctrl-btn" id="back10" aria-label="Back 10 seconds" title="Back 10 seconds (←)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><text x="12.5" y="15.5" text-anchor="middle" font-size="7" font-weight="700" fill="currentColor" stroke="none">10</text></svg>
+          </button>
+          <button type="button" class="ctrl-btn" id="play" aria-label="Play" title="Play (space)">
+            <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/></svg>
+            <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true" hidden><rect x="6" y="5" width="4" height="14" fill="currentColor" stroke="none"/><rect x="14" y="5" width="4" height="14" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <button type="button" class="ctrl-btn" id="forward10" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/><text x="11.5" y="15.5" text-anchor="middle" font-size="7" font-weight="700" fill="currentColor" stroke="none">10</text></svg>
+          </button>
+          <div class="speed-wrap">
+            <button type="button" class="ctrl-btn speed-btn" id="speed-btn" aria-haspopup="menu" aria-expanded="false" aria-label="Playback speed" title="Playback speed">1x</button>
+            <div class="speed-menu" id="speed-menu" role="menu" hidden>
+              <button type="button" class="speed-option" role="menuitemradio" data-rate="0.5" aria-checked="false">0.5x</button>
+              <button type="button" class="speed-option" role="menuitemradio" data-rate="1" aria-checked="true">1x</button>
+              <button type="button" class="speed-option" role="menuitemradio" data-rate="2" aria-checked="false">2x</button>
+              <button type="button" class="speed-option" role="menuitemradio" data-rate="4" aria-checked="false">4x</button>
+              <button type="button" class="speed-option" role="menuitemradio" data-rate="8" aria-checked="false">8x</button>
+            </div>
+          </div>
+          <button type="button" class="ctrl-btn" id="fullscreen" aria-label="Fullscreen" title="Fullscreen (f)">
+            <svg class="icon-expand" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+            <svg class="icon-compress" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/></svg>
+          </button>
+        </div>
+
+        <div class="live-controls" id="live-controls" hidden>
+          <div class="live-badge" id="live-badge" role="status">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span class="live-label">LIVE</span>
+          </div>
+          <div class="live-status" id="live-status" aria-live="polite">Connecting…</div>
+          <div class="live-actions">
+            <button type="button" class="ctrl-btn" id="live-quality" aria-label="Stream quality: SD" title="Stream quality">SD</button>
+            <button type="button" class="ctrl-btn" id="live-mute" aria-label="Unmute" title="Unmute (m)">
+              <svg class="icon-vol-on" viewBox="0 0 24 24" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+              <svg class="icon-vol-off" viewBox="0 0 24 24" aria-hidden="true" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M22 9l-6 6"/><path d="M16 9l6 6"/></svg>
+            </button>
+            <button type="button" class="ctrl-btn" id="live-fullscreen" aria-label="Fullscreen" title="Fullscreen (f)">
+              <svg class="icon-expand" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+              <svg class="icon-compress" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="mobile-controls" id="mobile-controls">
+      <button type="button" class="btn" id="prev-event-mobile" aria-label="Previous event" title="Previous event" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 20L9 12l10-8z"/><path d="M5 19V5"/></svg>
+      </button>
+      <nav class="tabs mobile-tabs" role="tablist" aria-label="View">
+        <button type="button" class="tab" role="tab" id="tab-timeline-mobile" data-tab="timeline" aria-selected="true" aria-controls="timeline-pane">Timeline</button>
+        <button type="button" class="tab" role="tab" id="tab-events-mobile" data-tab="events" aria-selected="false" aria-controls="events-pane">Events</button>
+      </nav>
+      <button type="button" class="btn" id="next-event-mobile" aria-label="Next event" title="Next event" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4l10 8-10 8z"/><path d="M19 5v14"/></svg>
+      </button>
+    </div>
+
+    <aside class="side-panel" id="side-panel">
+      <div class="timeline-pane" id="timeline-pane">
+        <div class="timeline" id="timeline" role="slider" tabindex="0" aria-label="Recording timeline" aria-orientation="vertical">
+          <div class="timeline-scroll" id="timeline-scroll">
+            <div class="timeline-spacer" id="timeline-spacer"></div>
+          </div>
+          <canvas class="timeline-canvas" id="timeline-canvas" aria-hidden="true"></canvas>
+          <div class="timeline-handlebar" id="timeline-handlebar">
+            <div class="handlebar-line"></div>
+            <div class="handlebar-pill"><span class="handlebar-time" id="handlebar-time">--:--:--</span></div>
+          </div>
+          <div class="timeline-zooms">
+            <button type="button" id="zoom-out" class="icon-btn zoom-btn" aria-label="Zoom out" title="Zoom out">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/><path d="M8 11h6"/></svg>
+            </button>
+            <button type="button" id="zoom-in" class="icon-btn zoom-btn" aria-label="Zoom in" title="Zoom in">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/><path d="M8 11h6"/><path d="M11 8v6"/></svg>
+            </button>
+          </div>
+          <div class="timeline-empty" id="timeline-empty" hidden>Nothing recorded</div>
+        </div>
+      </div>
+      <div class="events-pane" id="events-pane" hidden>
+        <div class="events-list" id="events-list"></div>
+        <div class="events-empty" id="events-empty" hidden>No events</div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="sr-only" id="status" role="status" aria-live="polite"></div>
+</div>
+<script src="/hls.light.min.js"></script>
+<script type="module" src="/viewer.js"></script>
+</body>
+</html>

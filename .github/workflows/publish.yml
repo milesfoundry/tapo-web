@@ -1,0 +1,51 @@
+name: Publish
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    if: github.repository == 'milesfoundry/tapo-web'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: |
+          docker build \
+            --label org.opencontainers.image.source=https://github.com/milesfoundry/tapo-web \
+            -t tapo-web:test .
+      - name: Run Python tests
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp \
+            -v "$PWD/tests:/tests:ro" \
+            -e PYTHONPATH=/tests:/app \
+            -w /tests \
+            tapo-web:test python3 /tests/test_all.py
+      - name: Push image
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag tapo-web:test "ghcr.io/milesfoundry/tapo-web:${tag}"
+          docker tag tapo-web:test ghcr.io/milesfoundry/tapo-web:latest
+          docker push "ghcr.io/milesfoundry/tapo-web:${tag}"
+          docker push ghcr.io/milesfoundry/tapo-web:latest
+          ref="$(docker inspect --format '{{index .RepoDigests 0}}' "ghcr.io/milesfoundry/tapo-web:${tag}")"
+          digest="sha256:${ref#*@sha256:}"
+          {
+            echo "### Published image"
+            echo
+            echo "- \`ghcr.io/milesfoundry/tapo-web:${tag}\`"
+            echo "- \`ghcr.io/milesfoundry/tapo-web@${digest}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

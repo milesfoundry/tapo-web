@@ -1,0 +1,33 @@
+[Unit]
+Description=tapo-web on port %i
+After=docker.service network-online.target
+Requires=docker.service
+PartOf=docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/tapo-web.env
+LoadCredentialEncrypted=camera:/etc/credstore.encrypted/tapo-web-camera
+LoadCredentialEncrypted=origin:/etc/credstore.encrypted/tapo-web-origin
+RuntimeDirectory=tapo-web-%i
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/install -d -o 10001 -g 10001 -m 0700 /var/lib/tapo-web /run/tapo-web-%i/secrets
+ExecStartPre=/usr/bin/install -o 10001 -g 10001 -m 0400 %d/camera %d/origin /run/tapo-web-%i/secrets/
+ExecStart=/usr/bin/docker run --rm --name tapo-web-%i --pull=never \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m,mode=1777 --cap-drop=ALL --security-opt=no-new-privileges \
+  --memory=512m --memory-swap=512m --cpus=1.5 --pids-limit=100 --log-opt max-size=5m --log-opt max-file=2 \
+  --network host \
+  --env GATEWAY_IP=${GATEWAY_IP} --env PUBLIC_HOST=${PUBLIC_HOST} --env TAPO_HOST=${TAPO_HOST} \
+  --env ORIGIN_HEADER=${ORIGIN_HEADER} \
+  --volume /run/tapo-web-%i/secrets:/run/secrets:ro \
+  --volume /var/lib/tapo-web:/state \
+  ${IMAGE} \
+  gunicorn --bind ${BIND_IP}:%i --workers 1 --threads 16 --timeout 120 --worker-tmp-dir /dev/shm 'viewer:from_env()'
+ExecStop=/usr/bin/docker stop -t 15 tapo-web-%i
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
