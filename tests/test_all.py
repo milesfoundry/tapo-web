@@ -1518,5 +1518,155 @@ class MarkerTests(unittest.TestCase):
                          ['Empty index marker'])
 
 
+
+class IndexRetentionTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.index = viewer.Index(Path(self.directory.name)/'index.sqlite', FakeCamera())
+        self.day = (dt.date.fromisoformat(viewer.today())-dt.timedelta(days=1)).isoformat()
+        self.start, self.end = day_bounds(self.day.replace('-', ''))
+
+    def refresh(self, recordings, events, correction=0):
+        with self.index.lock, self.index.db:
+            self.index.db.execute('DELETE FROM seen WHERE day=?', (self.day,))
+        with mock.patch.object(self.index.camera, 'day', return_value=(recordings, events, correction)):
+            return self.index.refresh(self.day)
+
+    def rows(self, table):
+        return self.index.query(f'SELECT start, stop, kind FROM {table} WHERE day=? ORDER BY start', self.day)
+
+    def test_old_events_survive_after_clips_are_overwritten(self):
+        s = self.start
+        self.refresh([(s, s+86400, 'continuous')],
+                     [(s+3600, s+3660, 'person'), (s+7200, s+7260, 'motion')])
+        self.assertIsNone(self.refresh([(s+10800, s+86400, 'continuous')],
+                                       [(s+14400, s+14460, 'person')]))
+        self.assertEqual(self.rows('rec'), [(s+10800, s+86400, 'continuous')])
+        self.assertEqual(self.rows('ev'), [
+            (s+3600, s+3660, 'person'),
+            (s+7200, s+7260, 'motion'),
+            (s+14400, s+14460, 'person'),
+        ])
+
+    def test_authoritative_range_replaces_changed_and_shifted_events(self):
+        s = self.start
+        earliest = s+1000
+        self.refresh([(earliest, s+86400, 'continuous')],
+                     [(s+2000, s+2100, 'person'), (s+3000, s+3100, 'motion')], 0)
+        self.refresh([(earliest, s+86400, 'continuous')],
+                     [(s+2000, s+2300, 'person'), (s+3000, s+3100, 'motion')], 0)
+        self.assertEqual(self.rows('ev'), [
+            (s+2000, s+2300, 'person'),
+            (s+3000, s+3100, 'motion'),
+        ])
+        self.refresh([(earliest, s+86400, 'continuous')],
+                     [(s+1880, s+2180, 'person'), (s+2880, s+2980, 'motion')], 120)
+        self.assertEqual(self.rows('ev'), [
+            (s+1880, s+2180, 'person'),
+            (s+2880, s+2980, 'motion'),
+        ])
+        seen = self.index.query('SELECT correction FROM seen WHERE day=?', self.day)
+        self.assertEqual(seen, [(120,)])
+
+    def test_partial_overwrite_keeps_event_straddling_earliest_clip(self):
+        s = self.start
+        self.refresh([(s, s+86400, 'continuous')], [(s+900, s+1100, 'person')])
+        self.refresh([(s+1000, s+86400, 'continuous')], [])
+        self.assertEqual(self.rows('rec'), [(s+1000, s+86400, 'continuous')])
+        self.assertEqual(self.rows('ev'), [(s+900, s+1100, 'person')])
+
+    def test_no_recordings_keeps_stored_events_but_clears_spans(self):
+        s = self.start
+        self.refresh([(s, s+86400, 'continuous')],
+                     [(s+3600, s+3660, 'person'), (s+7200, s+7260, 'motion')])
+        self.refresh([], [])
+        self.assertEqual(self.rows('rec'), [])
+        self.assertEqual(self.rows('ev'), [
+            (s+3600, s+3660, 'person'),
+            (s+7200, s+7260, 'motion'),
+        ])
+
+    def test_camera_error_keeps_recordings_and_events(self):
+        s = self.start
+        recordings = [(s, s+86400, 'continuous')]
+        events = [(s+3600, s+3660, 'person')]
+        self.refresh(recordings, events)
+        with self.index.lock, self.index.db:
+            self.index.db.execute('DELETE FROM seen WHERE day=?', (self.day,))
+        with mock.patch.object(self.index.camera, 'day',
+                               side_effect=CameraError('offline', 'down', 5)):
+            error = self.index.refresh(self.day)
+        self.assertEqual((error.code, error.retry), ('offline', 5))
+        self.assertEqual(self.rows('rec'), recordings)
+        self.assertEqual(self.rows('ev'), events)
+
+
+class DayAvailabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.app = viewer.create_app(FakeCamera(), self.directory.name,
+                                     self.directory.name+'/cache', 1024**2,
+                                     '127.0.0.1', 't.local', 'x')
+        self.addCleanup(self.app.live.close)
+        self.addCleanup(self.app.markers.close)
+        self.day = (dt.date.fromisoformat(viewer.today())-dt.timedelta(days=1)).isoformat()
+        self.start, self.end = day_bounds(self.day.replace('-', ''))
+
+    def expire(self):
+        with self.app.index.lock, self.app.index.db:
+            self.app.index.db.execute('DELETE FROM seen WHERE day=?', (self.day,))
+
+    def get_day(self, recordings, events):
+        self.expire()
+        with mock.patch.object(self.app.index.camera, 'day',
+                               return_value=(recordings, events, 0)):
+            response = self.app.test_client().get(f'/day/{self.day}', headers=H)
+        data = response.get_json()
+        response.close()
+        return data
+
+    def test_marks_expired_events_unavailable_without_flagging_growing_tail(self):
+        s = self.start
+        self.expire()
+        with mock.patch.object(self.app.index.camera, 'day',
+                               return_value=([(s, self.end, 'continuous')], [
+                                   (s+3600, s+3660, 'person'),
+                                   (s+7000, s+7400, 'motion'),
+                                   (s+8500, s+8600, 'pet'),
+                               ], 0)):
+            self.assertIsNone(self.app.index.refresh(self.day))
+        data = self.get_day(
+            [(s+7200, s+8000, 'continuous'), (s+10000, s+12000, 'continuous')],
+            [(s+10100, s+10160, 'person'), (s+12500, s+12560, 'motion')])
+        self.assertEqual(data['spans'], [[s+7200, s+8000], [s+10000, s+12000]])
+        by_start = {item['start']: item for item in data['events']}
+        self.assertNotIn(s+8500, by_start)
+        self.assertTrue(by_start[s+3600].get('unavailable'))
+        self.assertFalse(by_start[s+7000].get('unavailable', False))
+        self.assertFalse(by_start[s+10100].get('unavailable', False))
+        self.assertFalse(by_start[s+12500].get('unavailable', False))
+
+        data = self.get_day([], [])
+        self.assertEqual(data['spans'], [])
+        self.assertEqual([item['start'] for item in data['events']],
+                         [s+3600, s+7000, s+10100, s+12500])
+        self.assertTrue(all(item.get('unavailable') for item in data['events']))
+
+    def test_today_without_listed_recording_does_not_flag_unavailable(self):
+        day = viewer.today()
+        now = int(time.time())
+        with self.app.index.lock, self.app.index.db:
+            self.app.index.db.execute('DELETE FROM seen WHERE day=?', (day,))
+        with mock.patch.object(self.app.index.camera, 'day',
+                               return_value=([], [(now-10, now+10, 'person')], 0)):
+            response = self.app.test_client().get(f'/day/{day}', headers=H)
+        data = response.get_json()
+        response.close()
+        self.assertEqual(data['spans'], [])
+        self.assertEqual(len(data['events']), 1)
+        self.assertFalse(data['events'][0].get('unavailable', False))
+
 if __name__ == '__main__':
     unittest.main()

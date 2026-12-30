@@ -74,10 +74,19 @@ class Index:
             except CameraError as exc:
                 return exc
             with self.lock, self.db:
-                for table, rows in (('rec', recordings), ('ev', events)):
-                    self.db.execute(f'DELETE FROM {table} WHERE day=?', (day,))
-                    self.db.executemany(f'INSERT OR REPLACE INTO {table} VALUES(?,?,?,?)',
-                                        [(day, *row) for row in rows])
+                # Recording spans always mirror what is still on the card.
+                self.db.execute('DELETE FROM rec WHERE day=?', (day,))
+                self.db.executemany('INSERT OR REPLACE INTO rec VALUES(?,?,?,?)',
+                                    [(day, *row) for row in recordings])
+                # The camera is authoritative from its earliest remaining
+                # recording onwards. Older events are kept so the event list
+                # outlives clips the SD card has overwritten. If there are no
+                # recordings at all, keep the stored events too.
+                if recordings:
+                    earliest = min(row[0] for row in recordings)
+                    self.db.execute('DELETE FROM ev WHERE day=? AND start>=?', (day, earliest))
+                self.db.executemany('INSERT OR REPLACE INTO ev VALUES(?,?,?,?)',
+                                    [(day, *row) for row in events])
                 self.db.execute('INSERT OR REPLACE INTO seen VALUES(?,?,?)', (day, time.time(), correction))
                 oldest = (dt.date.fromisoformat(today())-dt.timedelta(days=KEEP_DAYS)).isoformat()
                 for table in ('rec', 'ev', 'seen', 'marker'):
@@ -201,8 +210,19 @@ def create_app(camera, state, cache_root, cache_bytes, gateway, host, origin, li
                 spans[-1][1] = stop
             else:
                 spans.append([piece.start, stop])
+        recordings = index.query('SELECT start, stop FROM rec WHERE day=?', day)
+        latest = max((stop for _, stop in recordings), default=None)
         events = index.query('SELECT start, stop, kind FROM ev WHERE day=? ORDER BY start', day)
-        items = [dict(start=a, end=b, kind=k) for a, b, k in events]
+        items = []
+        for a, b, k in events:
+            item = dict(start=a, end=b, kind=k)
+            overlap = any(rec_start < b and a < rec_stop for rec_start, rec_stop in recordings)
+            # An event in the growing tail may not have its newest recording
+            # listed yet, so only mark events with no footage left unavailable.
+            pending_tail = (latest is not None and b > latest) or (latest is None and day == today())
+            if not overlap and not pending_tail:
+                item['unavailable'] = True
+            items.append(item)
         items.extend(marker_events(day))
         items.sort(key=lambda item: item['start'])
         return dict(start=start, end=end, spans=spans, error=error.code if error else None,

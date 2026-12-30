@@ -1062,6 +1062,58 @@ async function runViewport(browser, viewport) {
     await page.locator('#live-btn').click();
     await waitLiveOff('live toggle');
 
+    // SD-card overwrite: an event whose clips were overwritten stays listed, is
+    // marked unavailable, loads no thumbnail, and selects as a gap.
+    await page.evaluate(async () => {
+      const response = await fetch('/_test/overwrite?day=2026-12-27&hour=4');
+      if (!response.ok) throw new Error(`overwrite setup ${response.status}`);
+    });
+    await page.goto(`${BASE_URL}/?date=2026-12-27&livehidden=1`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => {
+      const video = document.querySelector('video');
+      const handle = document.querySelector('#handlebar-time').textContent;
+      return handle !== '--:--:--' && document.querySelector('#state').hidden
+        && video.readyState >= 2 && document.querySelector('#spinner').hidden;
+    }, null, { timeout: 30000 });
+    await page.locator(tabSelector('events')).click();
+    await page.locator('#events-pane').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => {
+      const cards = [...document.querySelectorAll('.event-card')];
+      const unavailable = cards.filter((card) => card.classList.contains('is-unavailable'));
+      return cards.length === 3 && unavailable.length === 1
+        && cards.filter((card) => !card.classList.contains('is-unavailable'))
+          .every((card) => card.querySelector('img')?.classList.contains('loaded'));
+    }, null, { timeout: 30000 });
+    const expiredCard = await page.evaluate(() => {
+      const card = document.querySelector('.event-card.is-unavailable');
+      const label = card.querySelector('.event-unavailable');
+      const rect = label?.getBoundingClientRect();
+      return {
+        start: Number(card.dataset.start),
+        hasImg: Boolean(card.querySelector('img')),
+        placeholder: Boolean(card.querySelector('.thumb-placeholder')?.getClientRects().length),
+        label: label?.textContent || '',
+        labelVisible: Boolean(rect && rect.width > 20 && rect.height > 0
+          && getComputedStyle(label).display !== 'none'),
+        aria: card.getAttribute('aria-label') || '',
+      };
+    });
+    assert(expiredCard.hasImg === false && expiredCard.placeholder,
+      `${name}: unavailable event rendered a thumbnail or no placeholder`);
+    assert(expiredCard.label === 'Unavailable' && expiredCard.labelVisible,
+      `${name}: unavailable event label missing or hidden (${expiredCard.label})`);
+    assert(expiredCard.aria.includes('unavailable'), `${name}: unavailable event aria label missing state`);
+    assert(!requests.some((r) => r.path === `/thumb/${expiredCard.start}`),
+      `${name}: unavailable event requested a thumbnail`);
+    await page.locator('.event-card.is-unavailable').click();
+    await page.waitForFunction(() => !document.querySelector('#gap-banner').hidden, null, { timeout: 5000 });
+    const expiredGap = await getState(page);
+    assert(expiredGap.gapText.startsWith('No recording at'),
+      `${name}: unavailable event did not show gap handling (${expiredGap.gapText})`);
+    assert(expiredGap.playDisabled, `${name}: play should be disabled for an unavailable event`);
+    assert(!requests.some((r) => r.path === `/thumb/${expiredCard.start}`),
+      `${name}: selecting unavailable event requested a thumbnail`);
+
     assert(pageErrors.length === 0, `${name}: page errors: ${pageErrors.join('; ')}`);
     assert(consoleErrors.length === 0, `${name}: console errors: ${consoleErrors.join('; ')}`);
     const finalState = await getState(page);

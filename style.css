@@ -808,6 +808,24 @@ svg { display: block; }
 }
 .event-card.is-marker .event-duration { color: hsl(180 45% 65%); }
 
+/* Events whose footage the SD card has overwritten stay listed but play as a gap. */
+.event-card.is-unavailable .event-thumb { background: #141414; }
+.event-card.is-unavailable .thumb-placeholder { color: #4a4a4a; }
+.event-card.is-unavailable .event-dot,
+.event-card.is-unavailable .event-icon { opacity: .55; }
+.event-unavailable {
+  display: inline-block;
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, .16);
+  color: #f5b942;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
 /* Timeline */
 
 .timeline {

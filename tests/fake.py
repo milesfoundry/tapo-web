@@ -163,16 +163,27 @@ class Client:
         from camera import day_bounds
         a, b = day_bounds(day)
         b = min(b, int(time.time())-60)
+        cutoff = self.camera.overwrites.get(day)
+        if cutoff is None and '-' not in day:
+            cutoff = self.camera.overwrites.get(f'{day[:4]}-{day[4:6]}-{day[6:]}')
         rows, t = [], a
         while t < b:
-            if (t-a)//1800 != 5:  # one gap, 02:30-03:00
-                rows.append({'r': {'startTime': t, 'endTime': min(b, t+1800), 'vedio_type': 1}})
+            stop = min(b, t+1800)
+            if (t-a)//1800 != 5 and (cutoff is None or stop > cutoff):
+                start = max(t, cutoff) if cutoff is not None else t
+                rows.append({'r': {'startTime': start, 'endTime': stop, 'vedio_type': 1}})
             t += 1800
         return rows
 
     def getEvents(self, a, b):
         self.check()
-        return [{'start_time': a+3600*h+7, 'end_time': a+3600*h+71, 'alarm_type': 6, 'events_1': 32} for h in (1, 4, 6)]
+        events = [{'start_time': a+3600*h+7, 'end_time': a+3600*h+71, 'alarm_type': 6, 'events_1': 32} for h in (1, 4, 6)]
+        from camera import day_bounds
+        for day, cutoff in self.camera.overwrites.items():
+            day_start, day_stop = day_bounds(day.replace('-', ''))
+            if a < day_stop and b > day_start:
+                events = [row for row in events if row['start_time'] >= cutoff]
+        return events
 
     def getRecordingsList(self, a, b): return [{'x': {'date': b}}]
 
@@ -341,6 +352,7 @@ class FakeCamera(Camera):
         self.stall_once = False
         self.strip_pts = True
         self.cache = {}
+        self.overwrites = {}
         self.preview_active = 0
         self.preview_max = 2
         self.preview_count = 0
@@ -444,6 +456,21 @@ def app():
     def _clear_markers():
         with application.index.lock, application.index.db:
             application.index.db.execute('DELETE FROM marker')
+        return 'ok'
+
+    @application.get('/_test/overwrite')
+    def _overwrite():
+        day = request.args['day']
+        hour = int(request.args['hour'])
+        camera.overwrites.pop(day, None)
+        with application.index.lock, application.index.db:
+            application.index.db.execute('DELETE FROM seen WHERE day=?', (day,))
+        application.index.refresh(day)
+        from camera import day_bounds
+        cutoff = day_bounds(day.replace('-', ''))[0]+hour*3600
+        camera.overwrites[day] = cutoff
+        with application.index.lock, application.index.db:
+            application.index.db.execute('DELETE FROM seen WHERE day=?', (day,))
         return 'ok'
 
     return application

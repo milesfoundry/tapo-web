@@ -135,7 +135,7 @@ The container runs as UID/GID 10001 and listens on port 8777 by default.
 
 ## Storage and memory
 
-Video is cached only in the cache directory (`/tmp/tapo-web` in the container) and live preview files in `/tmp/tapo-live`; with the systemd unit both are in RAM-backed tmpfs. The cache is emptied at start, capped at `CACHE_MB`, swept every minute for expired files and abandoned work, and the least recently used files are removed first. MP4 downloads are streamed and never stored. The only persistent file is the index in `/state`, kept for 30 days (recording spans, camera events and optional MQTT markers). `GET /status` reports cache size, evictions, memory, camera state, recent download throughput and MQTT marker state.
+Video is cached only in the cache directory (`/tmp/tapo-web` in the container) and live preview files in `/tmp/tapo-live`; with the systemd unit both are in RAM-backed tmpfs. The cache is emptied at start, capped at `CACHE_MB`, swept every minute for expired files and abandoned work, and the least recently used files are removed first. MP4 downloads are streamed and never stored. The only persistent file is the index in `/state`, kept for 30 days (recording spans, camera events and optional MQTT markers). Recording spans always match what is still on the card; when the card overwrites old clips, their events stay in the list for the same 30 days and are marked unavailable. `GET /status` reports cache size, evictions, memory, camera state, recent download throughput and MQTT marker state.
 
 ## Tests
 

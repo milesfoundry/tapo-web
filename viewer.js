@@ -150,6 +150,7 @@ function parseEvent(raw) {
     end: Number.isFinite(end) ? end : start,
     kind: marker ? 'marker' : String(raw.kind || 'unknown'),
     marker,
+    unavailable: !marker && Boolean(raw.unavailable),
     label: marker && typeof raw.label === 'string' ? raw.label : '',
     icon: marker && typeof raw.icon === 'string' ? raw.icon : 'marker',
   };
@@ -160,7 +161,8 @@ function validEvent(event) {
 }
 function eventsSignature(events) {
   return JSON.stringify(events.map((event) => [
-    event.start, event.end, event.kind, event.marker ? 1 : 0, event.label, event.icon,
+    event.start, event.end, event.kind, event.marker ? 1 : 0, event.unavailable ? 1 : 0,
+    event.label, event.icon,
   ]));
 }
 
@@ -779,19 +781,23 @@ function renderEvents() {
       cardByEvent.set(event, card);
       continue;
     }
-    card.className = 'event-card';
+    const unavailable = Boolean(event.unavailable);
+    card.className = unavailable ? 'event-card is-unavailable' : 'event-card';
     card.dataset.kind = event.kind;
-    card.setAttribute('aria-label', `${kindLabel(event.kind)} event at ${formatClock(event.start)}, ${formatDuration(event.end - event.start)}`);
+    if (unavailable) card.dataset.unavailable = 'true';
+    const label = `${kindLabel(event.kind)} event at ${formatClock(event.start)}, ${formatDuration(event.end - event.start)}${unavailable ? ', unavailable' : ''}`;
+    card.setAttribute('aria-label', label);
     card.innerHTML = `
       <span class="event-thumb">
         <span class="thumb-placeholder">${kindSvg(event.kind)}</span>
-        <img alt="" decoding="async">
+        ${unavailable ? '' : '<img alt="" decoding="async">'}
       </span>
       <span class="event-meta">
         <span class="event-title">
           <span class="event-dot" style="background:${kindColor(event.kind)}"></span>
           <span class="event-icon">${kindSvg(event.kind)}</span>
           <span class="event-kind"></span>
+          ${unavailable ? '<span class="event-unavailable">Unavailable</span>' : ''}
         </span>
         <span class="event-sub">
           <span class="event-time">${formatClock(event.start)}</span>
@@ -807,7 +813,7 @@ function renderEvents() {
     });
     eventsList.append(card);
     cardByEvent.set(event, card);
-    jobs.push({ event, img: thumb, placeholder, gen: thumbGeneration });
+    if (!unavailable) jobs.push({ event, img: thumb, placeholder, gen: thumbGeneration });
   }
   currentThumbJobs = jobs;
   updateActiveCard();
